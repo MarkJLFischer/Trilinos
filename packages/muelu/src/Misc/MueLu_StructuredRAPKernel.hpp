@@ -24,6 +24,10 @@
 #include <Teuchos_ScalarTraits.hpp>
 #include <Teuchos_TimeMonitor.hpp>
 
+#include <unordered_map>
+#include <cstdint>
+#include <limits>
+
 #include <Xpetra_Matrix.hpp>
 #include <Xpetra_ImportFactory.hpp>
 #include <Xpetra_MapFactory.hpp>
@@ -49,6 +53,7 @@ class StructuredRAPKernel {
   using lo_view     = Kokkos::View<LocalOrdinal*, device_type>;
   using scalar_view = Kokkos::View<Scalar*, device_type>;
   using size_view   = Kokkos::View<size_t*, device_type>;
+  using uint32_view = Kokkos::View<uint32_t*, device_type>;
 
   KOKKOS_INLINE_FUNCTION
   static LocalOrdinal coarseAnchor(const LocalOrdinal coarse,
@@ -78,6 +83,15 @@ class StructuredRAPKernel {
     return {{coarse == 0 ? LO(0) : coarseAnchor(coarse - 1, numFine, numCoarse, rate),
              coarse + 1 == numCoarse ? numFine - 1
                                      : coarseAnchor(coarse + 1, numFine, numCoarse, rate)}};
+  }
+
+  template <int InterpolationOrder>
+  KOKKOS_INLINE_FUNCTION static Kokkos::Array<LO, 2> interpolationBounds(
+      LO coarse, LO numFine, LO numCoarse, LO rate) {
+    if constexpr (InterpolationOrder == 0)
+      return aggregateBounds(coarse, numFine, numCoarse, rate);
+    else
+      return linearSupportBounds(coarse, numFine, numCoarse, rate);
   }
 
   template <class Weight>
@@ -129,7 +143,6 @@ class StructuredRAPKernel {
     }
   };
 
- public:
   template <class View>
   static auto gatherToHost(
       const View& source, const std::vector<size_t>& sourceIndices,
@@ -161,17 +174,35 @@ class StructuredRAPKernel {
     values.erase(std::unique(values.begin(), values.end()), values.end());
   }
 
-  template <int InterpolationOrder, class LocalMatrix, class CoefficientView>
+  template <int InterpolationOrder, class LocalMatrix,
+            class CoefficientView>
   KOKKOS_INLINE_FUNCTION static auto weightedAValue(
       const LocalMatrix& localA, const size_t address,
-      const CoefficientView& coefficients, const size_t contribution) {
+      const CoefficientView& coefficients,
+      const size_t contribution) {
     auto value = localA.values(address);
     if (InterpolationOrder == 1)
       value *= coefficients(contribution);
     return value;
   }
 
- public:
+  template <bool DirectOffsets, class LocalMatrix, class OffsetView>
+  KOKKOS_INLINE_FUNCTION static size_t aValueAddress(
+      const LocalMatrix& localA, const size_t contribution,
+      const size_t firstAValue, const size_t firstFineNode,
+      const size_t numDofs, const size_t rowDof,
+      const OffsetView& fineNodeOffsets,
+      const OffsetView& aRowEntryOffsets,
+      const OffsetView& directAValueOffsets) {
+    if constexpr (DirectOffsets) {
+      return firstAValue + directAValueOffsets(contribution);
+    } else {
+      const size_t aRow =
+          (firstFineNode + fineNodeOffsets(contribution)) * numDofs + rowDof;
+      return localA.graph.row_map(aRow) + aRowEntryOffsets(contribution);
+    }
+  }
+
   struct AxisClassMap {
     lo_view boundaryClasses;
     LO numCoordinates = 0;
@@ -194,6 +225,29 @@ class StructuredRAPKernel {
       return coordinate >= leftCount &&
              coordinate < numCoordinates - rightCount;
     }
+  };
+
+  struct NumericPlan {
+    Kokkos::Array<AxisClassMap, 3> coarseAggregatePlanClass;
+    uint32_view reverseContributionOffsets;
+    uint32_view reverseFineNodeOffsets;
+    uint32_view reverseARowEntryOffsets;
+    uint32_view reverseDirectAValueOffsets;
+    scalar_view reverseCoefficients;
+    Kokkos::Array<size_t, 3> numAggregatePlanClasses;
+    Kokkos::Array<LO, 3> localFineNodes;
+    Kokkos::Array<LO, 3> localCoarseNodes;
+    Kokkos::Array<LO, 3> coarseningRate;
+    size_t maxAcEntriesPerRow = 0;
+    size_t localAEntries      = 0;
+    size_t localAcEntries     = 0;
+    const void* aRowMapData   = nullptr;
+    const void* aEntriesData  = nullptr;
+    const void* acRowMapData  = nullptr;
+    const void* acEntriesData = nullptr;
+    LO dofsPerNode            = 0;
+    int numDimensions         = 0;
+    int interpolationOrder    = -1;
   };
 
  private:
@@ -269,7 +323,6 @@ class StructuredRAPKernel {
         static_cast<size_t>(localCoarseNodes[1]) *
         static_cast<size_t>(localCoarseNodes[2]) *
         static_cast<size_t>(dofsPerNode);
-    const bool distributed = A.getRowMap()->getComm()->getSize() > 1;
     const bool useDetectedStencil =
         (interpolationOrder == 0 || interpolationOrder == 1) &&
         (numDimensions >= 1 && numDimensions <= 3) &&
@@ -315,32 +368,48 @@ class StructuredRAPKernel {
     const size_t numDofs = static_cast<size_t>(dofsPerNode);
 
     Kokkos::Array<AxisClassMap, 3> coarseAggregatePlanClass;
-    size_view reverseContributionOffsets;
-    size_view reverseFineNodeOffsets;
-    size_view reverseARowEntryOffsets;
-    size_view reverseDirectAValueOffsets;
+    uint32_view reverseContributionOffsets;
+    uint32_view reverseFineNodeOffsets;
+    uint32_view reverseARowEntryOffsets;
+    uint32_view reverseDirectAValueOffsets;
     scalar_view reverseCoefficients;
     Kokkos::Array<size_t, 3> numAggregatePlanClasses;
     size_t maxAcEntriesPerRow = 0;
-    {
+    const std::string planParameterName = "StructuredRAP numeric plan";
+    Teuchos::RCP<NumericPlan> numericPlan;
+    bool reuseNumericPlan = false;
+    if (!params.is_null() &&
+        params->isType<Teuchos::RCP<NumericPlan>>(planParameterName)) {
+      numericPlan = params->get<Teuchos::RCP<NumericPlan>>(planParameterName);
+      reuseNumericPlan = !numericPlan.is_null() &&
+          numericPlan->numDimensions == numDimensions &&
+          numericPlan->interpolationOrder == interpolationOrder &&
+          numericPlan->dofsPerNode == dofsPerNode &&
+          numericPlan->localFineNodes == localFineNodes &&
+          numericPlan->localCoarseNodes == localCoarseNodes &&
+          numericPlan->coarseningRate == coarseningRate &&
+          numericPlan->localAEntries == localA.nnz() &&
+          numericPlan->localAcEntries == localAc.nnz() &&
+          numericPlan->aRowMapData == localA.graph.row_map.data() &&
+          numericPlan->aEntriesData == localA.graph.entries.data() &&
+          numericPlan->acRowMapData == localAc.graph.row_map.data() &&
+          numericPlan->acEntriesData == localAc.graph.entries.data();
+    }
+    if (reuseNumericPlan) {
+      coarseAggregatePlanClass = numericPlan->coarseAggregatePlanClass;
+      reverseContributionOffsets = numericPlan->reverseContributionOffsets;
+      reverseFineNodeOffsets = numericPlan->reverseFineNodeOffsets;
+      reverseARowEntryOffsets = numericPlan->reverseARowEntryOffsets;
+      reverseDirectAValueOffsets = numericPlan->reverseDirectAValueOffsets;
+      reverseCoefficients = numericPlan->reverseCoefficients;
+      numAggregatePlanClasses = numericPlan->numAggregatePlanClasses;
+      maxAcEntriesPerRow = numericPlan->maxAcEntriesPerRow;
+    } else {
       Teuchos::TimeMonitor timer(
           *Teuchos::TimeMonitor::getNewTimer(
               timerPrefix + "prepare numeric entry plan"));
 
-      if (interpolationOrder == 0) {
-        const bool fineStencilHasCenter = std::any_of(
-            fineStencil.stencilOffsets.begin(), fineStencil.stencilOffsets.end(),
-            [](const auto& offset) {
-              return offset.x == 0 && offset.y == 0 && offset.z == 0;
-            });
-        maxAcEntriesPerRow =
-            (numFineStencilOffsets +
-             (fineStencilHasCenter ? size_t(0) : size_t(1))) * numDofs;
-      } else {
-        maxAcEntriesPerRow = (numDimensions == 1 ? size_t(3)
-                              : numDimensions == 2 ? size_t(9)
-                                                   : size_t(27)) * numDofs;
-      }
+      maxAcEntriesPerRow = Ac.getLocalMaxNumRowEntries();
 
       const size_t leftBoundaryDepth[3] = {
           static_cast<size_t>(std::max(0, -minStencilOffset[0])),
@@ -545,12 +614,13 @@ class StructuredRAPKernel {
       std::vector<std::vector<PlanContribution>> reverseBuckets(reverseBucketCount);
       struct PendingContribution {
         size_t reverseRow, fineNodeOffset, aRowEntryOffset, directAValueOffset;
-        size_t acRowBegin, acRowEnd;
         size_t aEntry;
         Scalar restrictionWeight;
       };
       std::vector<PendingContribution> pendingContributions;
       std::vector<size_t> planAcEntries;
+      std::vector<size_t> planAcRowBegins(reversePlanRowCount);
+      std::vector<size_t> planAcRowEnds(reversePlanRowCount);
       for (size_t zClass = 0; zClass < numAggregatePlanClasses[2]; ++zClass) {
         const auto& zAggregate  = aggregatePlanClasses[2][zClass];
         const LO coarseZ        = zAggregate.representativeCoarse;
@@ -584,6 +654,8 @@ class StructuredRAPKernel {
               const size_t acRow      = coarseNode * numDofs + rowDof;
               const size_t acRowBegin = acRowMapOffset(acRow);
               const size_t acRowEnd   = acRowMapOffset(acRow + 1);
+              planAcRowBegins[reverseRow] = acRowBegin;
+              planAcRowEnds[reverseRow]   = acRowEnd;
               for (size_t acEntry = acRowBegin; acEntry < acRowEnd; ++acEntry)
                 planAcEntries.push_back(acEntry);
               const size_t firstAValue =
@@ -613,7 +685,6 @@ class StructuredRAPKernel {
                       pendingContributions.push_back(PendingContribution{
                           reverseRow, sourceFineNode - firstFineNode,
                           aEntry - aRowBegin, aEntry - firstAValue,
-                          acRowBegin, acRowEnd,
                           aEntry, restrictionWeight});
                   }
                 }
@@ -635,6 +706,23 @@ class StructuredRAPKernel {
       const auto gatheredAcEntriesHost = gatherToHost(
           localAc.graph.entries, planAcEntries,
           "StructuredRAP: compact Ac entries", executionSpace);
+
+      std::vector<std::unordered_map<LO, size_t>> acColumnOffsets(
+          reversePlanRowCount);
+      for (size_t reverseRow = 0; reverseRow < reversePlanRowCount;
+           ++reverseRow) {
+        auto& lookup = acColumnOffsets[reverseRow];
+        lookup.reserve(planAcRowEnds[reverseRow] - planAcRowBegins[reverseRow]);
+        for (size_t acEntry = planAcRowBegins[reverseRow];
+             acEntry < planAcRowEnds[reverseRow]; ++acEntry) {
+          const size_t compactAcEntry = static_cast<size_t>(
+              std::lower_bound(planAcEntries.begin(), planAcEntries.end(),
+                               acEntry) -
+              planAcEntries.begin());
+          lookup.emplace(gatheredAcEntriesHost(compactAcEntry),
+                         acEntry - planAcRowBegins[reverseRow]);
+        }
+      }
 
       std::vector<LO> planFineColumns;
       planFineColumns.reserve(pendingContributions.size());
@@ -737,7 +825,7 @@ class StructuredRAPKernel {
         }
       }
 
-      if (distributed) {
+      if (!remoteFineGids.empty()) {
         const auto remoteFineMap =
             Xpetra::MapFactory<LO, GlobalOrdinal, Node>::Build(
                 A.getRowMap()->lib(),
@@ -792,64 +880,86 @@ class StructuredRAPKernel {
         }
       }
 
-      for (const auto& contribution : pendingContributions) {
-        const size_t fineEntry = static_cast<size_t>(std::lower_bound(
-            planAEntries.begin(), planAEntries.end(), contribution.aEntry) -
-            planAEntries.begin());
-        const LO fineColumn = gatheredAEntriesHost(fineEntry);
-        const size_t column = static_cast<size_t>(std::lower_bound(
-            planFineColumns.begin(), planFineColumns.end(), fineColumn) -
-            planFineColumns.begin());
+      std::unordered_map<size_t, size_t> planAEntryIndices;
+      planAEntryIndices.reserve(planAEntries.size());
+      for (size_t index = 0; index < planAEntries.size(); ++index)
+        planAEntryIndices.emplace(planAEntries[index], index);
+      std::unordered_map<LO, size_t> planFineColumnIndices;
+      planFineColumnIndices.reserve(planFineColumns.size());
+      for (size_t index = 0; index < planFineColumns.size(); ++index)
+        planFineColumnIndices.emplace(planFineColumns[index], index);
+      std::vector<Kokkos::Array<LO, 8>> planTargetColumns(
+          planFineColumns.size());
+      for (size_t column = 0; column < planFineColumns.size(); ++column) {
         for (size_t interpolation = 0;
              interpolation < maxInterpolationEntries; ++interpolation) {
           const GlobalOrdinal targetGid =
               planTargetGids[column][interpolation];
-          if (targetGid == invalidGO)
-            continue;
+          planTargetColumns[column][interpolation] =
+              targetGid == invalidGO
+                  ? invalidLO
+                  : coarseColumnMap->getLocalElement(targetGid);
+        }
+      }
+
+      for (const auto& contribution : pendingContributions) {
+        const size_t fineEntry =
+            planAEntryIndices.find(contribution.aEntry)->second;
+        const LO fineColumn = gatheredAEntriesHost(fineEntry);
+        const size_t column = planFineColumnIndices.find(fineColumn)->second;
+        for (size_t interpolation = 0;
+             interpolation < maxInterpolationEntries; ++interpolation) {
           const Scalar targetWeight = planTargetWeights[column][interpolation];
-          const LO targetColumn =
-              coarseColumnMap->getLocalElement(targetGid);
+          const LO targetColumn = planTargetColumns[column][interpolation];
           if (targetColumn == invalidLO)
             continue;
-          for (size_t acEntry = contribution.acRowBegin;
-               acEntry < contribution.acRowEnd; ++acEntry) {
-            const size_t compactAcEntry = static_cast<size_t>(
-                std::lower_bound(planAcEntries.begin(), planAcEntries.end(),
-                                 acEntry) -
-                planAcEntries.begin());
-            if (gatheredAcEntriesHost(compactAcEntry) == targetColumn) {
+          const auto found =
+              acColumnOffsets[contribution.reverseRow].find(targetColumn);
+          if (found != acColumnOffsets[contribution.reverseRow].end()) {
+              const size_t acOffset = found->second;
               const size_t bucket =
                   contribution.reverseRow * maxAcEntriesPerRow +
-                  acEntry - contribution.acRowBegin;
+                  acOffset;
               reverseBuckets[bucket].push_back(PlanContribution{
                   contribution.fineNodeOffset,
                   contribution.aRowEntryOffset,
                   contribution.directAValueOffset,
                   contribution.restrictionWeight * targetWeight});
-              break;
-            }
           }
         }
       }
       size_t numContributions = 0;
       for (const auto& bucket : reverseBuckets)
         numContributions += bucket.size();
-      PlanArray<size_view> offsets(
+      TEUCHOS_TEST_FOR_EXCEPTION(
+          numContributions > std::numeric_limits<uint32_t>::max(),
+          std::overflow_error,
+          "StructuredRAP contribution plan exceeds 32-bit offsets.");
+      PlanArray<uint32_view> offsets(
           "StructuredRAP: reverse contribution offsets",
           reverseBucketCount + 1);
-      PlanArray<size_view> fineNodeOffsets(
+      PlanArray<uint32_view> fineNodeOffsets(
           "StructuredRAP: reverse fine node offsets", numContributions);
-      PlanArray<size_view> aRowEntryOffsets(
+      PlanArray<uint32_view> aRowEntryOffsets(
           "StructuredRAP: reverse A row entry offsets", numContributions);
-      PlanArray<size_view> directAValueOffsets(
+      PlanArray<uint32_view> directAValueOffsets(
           "StructuredRAP: reverse direct A value offsets", numContributions);
       size_t contribution = 0;
       for (size_t bucket = 0; bucket < reverseBucketCount; ++bucket) {
         offsets.host(bucket) = contribution;
         for (const auto& entry : reverseBuckets[bucket]) {
-          fineNodeOffsets.host(contribution)     = entry.fineNodeOffset;
-          aRowEntryOffsets.host(contribution)    = entry.aRowEntryOffset;
-          directAValueOffsets.host(contribution) = entry.directAValueOffset;
+          TEUCHOS_TEST_FOR_EXCEPTION(
+              entry.fineNodeOffset > std::numeric_limits<uint32_t>::max() ||
+                  entry.aRowEntryOffset > std::numeric_limits<uint32_t>::max() ||
+                  entry.directAValueOffset > std::numeric_limits<uint32_t>::max(),
+              std::overflow_error,
+              "StructuredRAP contribution offset exceeds 32 bits.");
+          fineNodeOffsets.host(contribution) =
+              static_cast<uint32_t>(entry.fineNodeOffset);
+          aRowEntryOffsets.host(contribution) =
+              static_cast<uint32_t>(entry.aRowEntryOffset);
+          directAValueOffsets.host(contribution) =
+              static_cast<uint32_t>(entry.directAValueOffset);
           ++contribution;
         }
       }
@@ -859,17 +969,41 @@ class StructuredRAPKernel {
       reverseARowEntryOffsets          = aRowEntryOffsets.copyToDevice(executionSpace);
       reverseDirectAValueOffsets       = directAValueOffsets.copyToDevice(executionSpace);
       if (interpolationOrder == 1) {
-        PlanArray<scalar_view> coefficients(
-            "StructuredRAP: reverse interpolation coefficients", numContributions);
+        PlanArray<scalar_view> directCoefficients(
+            "StructuredRAP: direct interpolation coefficients",
+            numContributions);
         contribution = 0;
         for (const auto& bucket : reverseBuckets)
           for (const auto& entry : bucket)
-            coefficients.host(contribution++) = entry.coefficient;
-        reverseCoefficients = coefficients.copyToDevice(executionSpace);
-        executionSpace.fence("StructuredRAP: interpolation coefficients ready");
+            directCoefficients.host(contribution++) = entry.coefficient;
+        reverseCoefficients = directCoefficients.copyToDevice(executionSpace);
       }
 
       executionSpace.fence("StructuredRAP: numeric entry plan prepared");
+      if (!params.is_null()) {
+        numericPlan = Teuchos::rcp(new NumericPlan);
+        numericPlan->coarseAggregatePlanClass = coarseAggregatePlanClass;
+        numericPlan->reverseContributionOffsets = reverseContributionOffsets;
+        numericPlan->reverseFineNodeOffsets = reverseFineNodeOffsets;
+        numericPlan->reverseARowEntryOffsets = reverseARowEntryOffsets;
+        numericPlan->reverseDirectAValueOffsets = reverseDirectAValueOffsets;
+        numericPlan->reverseCoefficients = reverseCoefficients;
+        numericPlan->numAggregatePlanClasses = numAggregatePlanClasses;
+        numericPlan->localFineNodes = localFineNodes;
+        numericPlan->localCoarseNodes = localCoarseNodes;
+        numericPlan->coarseningRate = coarseningRate;
+        numericPlan->maxAcEntriesPerRow = maxAcEntriesPerRow;
+        numericPlan->localAEntries = localA.nnz();
+        numericPlan->localAcEntries = localAc.nnz();
+        numericPlan->aRowMapData = localA.graph.row_map.data();
+        numericPlan->aEntriesData = localA.graph.entries.data();
+        numericPlan->acRowMapData = localAc.graph.row_map.data();
+        numericPlan->acEntriesData = localAc.graph.entries.data();
+        numericPlan->dofsPerNode = dofsPerNode;
+        numericPlan->numDimensions = numDimensions;
+        numericPlan->interpolationOrder = interpolationOrder;
+        params->set(planParameterName, numericPlan);
+      }
     }
 
     {
@@ -880,27 +1014,27 @@ class StructuredRAPKernel {
       auto runNumeric = [&](auto interpolationOrderTag) {
         constexpr int numericInterpolationOrder =
             decltype(interpolationOrderTag)::value;
-        range_policy policy(executionSpace, 0, numCoarseNodes);
-        Kokkos::parallel_for(
+        auto runPass = [&](auto directOffsetsTag) {
+          constexpr bool directOffsetsPass =
+              decltype(directOffsetsTag)::value;
+          range_policy policy(executionSpace, 0, numCoarseNodes);
+          Kokkos::parallel_for(
             "StructuredRAP: structured interpolation P^T A P",
             policy,
             KOKKOS_LAMBDA(const size_t coarseNodeIndex) {
-            const LO coarseNode         = static_cast<LO>(coarseNodeIndex);
-            const LO coarseX            = coarseNode % localCoarseNodes[0];
-            const LO coarseYZ           = coarseNode / localCoarseNodes[0];
-            const LO coarseY            = coarseYZ % localCoarseNodes[1];
-            const LO coarseZ            = coarseYZ / localCoarseNodes[1];
+            const LO coarseNode = static_cast<LO>(coarseNodeIndex);
+            const LO coarseX = coarseNode % localCoarseNodes[0];
+            const LO coarseYZ = coarseNode / localCoarseNodes[0];
+            const LO coarseY = coarseYZ % localCoarseNodes[1];
+            const LO coarseZ = coarseYZ / localCoarseNodes[1];
             const size_t firstCoarseRow = coarseNodeIndex * numDofs;
 
-            const auto fineXBounds = numericInterpolationOrder == 0
-                ? aggregateBounds(coarseX, localFineNodes[0], localCoarseNodes[0], coarseningRate[0])
-                : linearSupportBounds(coarseX, localFineNodes[0], localCoarseNodes[0], coarseningRate[0]);
-            const auto fineYBounds = numericInterpolationOrder == 0
-                ? aggregateBounds(coarseY, localFineNodes[1], localCoarseNodes[1], coarseningRate[1])
-                : linearSupportBounds(coarseY, localFineNodes[1], localCoarseNodes[1], coarseningRate[1]);
-            const auto fineZBounds = numericInterpolationOrder == 0
-                ? aggregateBounds(coarseZ, localFineNodes[2], localCoarseNodes[2], coarseningRate[2])
-                : linearSupportBounds(coarseZ, localFineNodes[2], localCoarseNodes[2], coarseningRate[2]);
+            const auto fineXBounds = interpolationBounds<numericInterpolationOrder>(
+                coarseX, localFineNodes[0], localCoarseNodes[0], coarseningRate[0]);
+            const auto fineYBounds = interpolationBounds<numericInterpolationOrder>(
+                coarseY, localFineNodes[1], localCoarseNodes[1], coarseningRate[1]);
+            const auto fineZBounds = interpolationBounds<numericInterpolationOrder>(
+                coarseZ, localFineNodes[2], localCoarseNodes[2], coarseningRate[2]);
             const size_t firstFineNode =
                 static_cast<size_t>(fineXBounds[0]) +
                 static_cast<size_t>(localFineNodes[0]) *
@@ -912,6 +1046,8 @@ class StructuredRAPKernel {
                  coarseAggregatePlanClass[1].isInterior(coarseY)) &&
                 (numDimensions < 3 ||
                  coarseAggregatePlanClass[2].isInterior(coarseZ));
+            if (useDirectOffsets != directOffsetsPass)
+              return;
             const size_t reversePlanNodeBegin =
                 ((static_cast<size_t>(coarseAggregatePlanClass[2](coarseZ)) *
                       numAggregatePlanClasses[1] +
@@ -934,73 +1070,57 @@ class StructuredRAPKernel {
                 const size_t contributionEnd   = reverseContributionOffsets(bucket + 1);
                 local_scalar_type sum0 = zero, sum1 = zero, sum2 = zero, sum3 = zero;
                 size_t contribution = contributionBegin;
-                if (useDirectOffsets) {
-                  for (; contribution + 3 < contributionEnd; contribution += 4) {
-                    sum0 += weightedAValue<numericInterpolationOrder>(
-                        localA, firstAValue + reverseDirectAValueOffsets(contribution),
-                        reverseCoefficients, contribution);
-                    sum1 += weightedAValue<numericInterpolationOrder>(
-                        localA, firstAValue + reverseDirectAValueOffsets(contribution + 1),
-                        reverseCoefficients, contribution + 1);
-                    sum2 += weightedAValue<numericInterpolationOrder>(
-                        localA, firstAValue + reverseDirectAValueOffsets(contribution + 2),
-                        reverseCoefficients, contribution + 2);
-                    sum3 += weightedAValue<numericInterpolationOrder>(
-                        localA, firstAValue + reverseDirectAValueOffsets(contribution + 3),
-                        reverseCoefficients, contribution + 3);
-                  }
-                  local_scalar_type sum = (sum0 + sum1) + (sum2 + sum3);
-                  for (; contribution < contributionEnd; ++contribution)
-                    sum += weightedAValue<numericInterpolationOrder>(
-                        localA, firstAValue + reverseDirectAValueOffsets(contribution),
-                        reverseCoefficients, contribution);
-                  localAc.values(acRowBegin + acOffset) = sum;
-                } else {
-                  for (; contribution + 3 < contributionEnd; contribution += 4) {
-                    const size_t aRow0 =
-                        (firstFineNode + reverseFineNodeOffsets(contribution)) *
-                            numDofs +
-                        rowDof;
-                    const size_t aRow1 =
-                        (firstFineNode + reverseFineNodeOffsets(contribution + 1)) *
-                            numDofs +
-                        rowDof;
-                    const size_t aRow2 =
-                        (firstFineNode + reverseFineNodeOffsets(contribution + 2)) *
-                            numDofs +
-                        rowDof;
-                    const size_t aRow3 =
-                        (firstFineNode + reverseFineNodeOffsets(contribution + 3)) *
-                            numDofs +
-                        rowDof;
-                    sum0 += weightedAValue<numericInterpolationOrder>(
-                        localA, localA.graph.row_map(aRow0) + reverseARowEntryOffsets(contribution),
-                        reverseCoefficients, contribution);
-                    sum1 += weightedAValue<numericInterpolationOrder>(
-                        localA, localA.graph.row_map(aRow1) + reverseARowEntryOffsets(contribution + 1),
-                        reverseCoefficients, contribution + 1);
-                    sum2 += weightedAValue<numericInterpolationOrder>(
-                        localA, localA.graph.row_map(aRow2) + reverseARowEntryOffsets(contribution + 2),
-                        reverseCoefficients, contribution + 2);
-                    sum3 += weightedAValue<numericInterpolationOrder>(
-                        localA, localA.graph.row_map(aRow3) + reverseARowEntryOffsets(contribution + 3),
-                        reverseCoefficients, contribution + 3);
-                  }
-                  local_scalar_type sum = (sum0 + sum1) + (sum2 + sum3);
-                  for (; contribution < contributionEnd; ++contribution) {
-                    const size_t aRow =
-                        (firstFineNode + reverseFineNodeOffsets(contribution)) *
-                            numDofs +
-                        rowDof;
-                    sum += weightedAValue<numericInterpolationOrder>(
-                        localA, localA.graph.row_map(aRow) + reverseARowEntryOffsets(contribution),
-                        reverseCoefficients, contribution);
-                  }
-                  localAc.values(acRowBegin + acOffset) = sum;
+                for (; contribution + 3 < contributionEnd; contribution += 4) {
+                  sum0 += weightedAValue<numericInterpolationOrder>(
+                      localA, aValueAddress<directOffsetsPass>(
+                                  localA, contribution, firstAValue,
+                                  firstFineNode, numDofs, rowDof,
+                                  reverseFineNodeOffsets,
+                                  reverseARowEntryOffsets,
+                                  reverseDirectAValueOffsets),
+                      reverseCoefficients, contribution);
+                  sum1 += weightedAValue<numericInterpolationOrder>(
+                      localA, aValueAddress<directOffsetsPass>(
+                                  localA, contribution + 1, firstAValue,
+                                  firstFineNode, numDofs, rowDof,
+                                  reverseFineNodeOffsets,
+                                  reverseARowEntryOffsets,
+                                  reverseDirectAValueOffsets),
+                      reverseCoefficients, contribution + 1);
+                  sum2 += weightedAValue<numericInterpolationOrder>(
+                      localA, aValueAddress<directOffsetsPass>(
+                                  localA, contribution + 2, firstAValue,
+                                  firstFineNode, numDofs, rowDof,
+                                  reverseFineNodeOffsets,
+                                  reverseARowEntryOffsets,
+                                  reverseDirectAValueOffsets),
+                      reverseCoefficients, contribution + 2);
+                  sum3 += weightedAValue<numericInterpolationOrder>(
+                      localA, aValueAddress<directOffsetsPass>(
+                                  localA, contribution + 3, firstAValue,
+                                  firstFineNode, numDofs, rowDof,
+                                  reverseFineNodeOffsets,
+                                  reverseARowEntryOffsets,
+                                  reverseDirectAValueOffsets),
+                      reverseCoefficients, contribution + 3);
                 }
+                local_scalar_type sum = (sum0 + sum1) + (sum2 + sum3);
+                for (; contribution < contributionEnd; ++contribution)
+                  sum += weightedAValue<numericInterpolationOrder>(
+                      localA, aValueAddress<directOffsetsPass>(
+                                  localA, contribution, firstAValue,
+                                  firstFineNode, numDofs, rowDof,
+                                  reverseFineNodeOffsets,
+                                  reverseARowEntryOffsets,
+                                  reverseDirectAValueOffsets),
+                      reverseCoefficients, contribution);
+                localAc.values(acRowBegin + acOffset) = sum;
               }
             }
             });
+        };
+        runPass(std::true_type{});
+        runPass(std::false_type{});
         executionSpace.fence(
             "StructuredRAP: structured product complete");
       };
