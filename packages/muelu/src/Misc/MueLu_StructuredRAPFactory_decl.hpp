@@ -95,6 +95,9 @@ class StructuredRAPFactory : public TwoLevelFactoryBase {
     LocalOrdinal dofsPerNode;
     std::vector<StencilOffset> stencilOffsets;
     std::vector<FineStencilEntry> entries;
+    // A dense interior sample alone cannot certify boundary rows.
+    enum class BlockLayout { Unknown, Sparse, Dense };
+    BlockLayout blockLayout = BlockLayout::Unknown;
   };
 
   struct StructuredGraphSpec {

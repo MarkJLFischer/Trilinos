@@ -392,6 +392,8 @@ StructuredRAPFactory<Scalar, LocalOrdinal, GlobalOrdinal, Node>::DetectFineStenc
 
   TEUCHOS_TEST_FOR_EXCEPTION(stencil.stencilOffsets.empty(), Exceptions::RuntimeError,
                              prefix << "the representative interior rows are empty.");
+  if (stencil.entries.size() != stencil.stencilOffsets.size() * dofsPerNode * dofsPerNode)
+    stencil.blockLayout = FineStencilSpec::BlockLayout::Sparse;
   return stencil;
 }
 
@@ -484,6 +486,7 @@ StructuredRAPFactory<Scalar, LocalOrdinal, GlobalOrdinal, Node>::MakeCoarseStenc
   metadata.numDimensions  = coarseStencil.numDimensions;
   metadata.dofsPerNode    = coarseStencil.dofsPerNode;
   metadata.stencilOffsets = coarseStencil.stencilOffsets;
+  metadata.blockLayout    = FineStencilSpec::BlockLayout::Dense;
   metadata.entries.reserve(
       coarseStencil.stencilOffsets.size() *
       Teuchos::as<size_t>(coarseStencil.dofsPerNode) *
@@ -666,11 +669,9 @@ void StructuredRAPFactory<Scalar, LocalOrdinal, GlobalOrdinal, Node>::Build(Leve
             : fineLevel.Get<FineStencilSpec>("structuredFineStencil", this);
     const StructuredGraphSpec graphSpec =
         DeriveCoarseRAPStencil(fineStencil, interpolationOrder);
-    Set(coarseLevel, "structuredFineStencil",
-        MakeCoarseStencilMetadata(graphSpec));
-
     {
       RCP<ParameterList> RAPparams;
+      bool denseCoarseGraph = false;
       {
         SubFactoryMonitor mGraph(*this, "Prebuilding coarse Ac graph", coarseLevel);
 
@@ -687,6 +688,7 @@ void StructuredRAPFactory<Scalar, LocalOrdinal, GlobalOrdinal, Node>::Build(Leve
           Ac = RAPparams->get<RCP<Matrix>>("graph");
           TEUCHOS_TEST_FOR_EXCEPTION(Ac.is_null(), Exceptions::RuntimeError,
                                      "StructuredRAPFactory::Build(): \"RAP reuse data\" graph is null.");
+          denseCoarseGraph = RAPparams->get("StructuredRAP dense graph", false);
           Ac->SetMaxEigenvalueEstimate(-Teuchos::ScalarTraits<SC>::one());
         } else {
           // If reuse data is not available, prebuild the sparse graph from the
@@ -695,6 +697,7 @@ void StructuredRAPFactory<Scalar, LocalOrdinal, GlobalOrdinal, Node>::Build(Leve
                                   << " stencil with " << graphSpec.stencilOffsets.size()
                                   << " nodal entries." << std::endl;
           GetStructuredGraph(Ac, P, lCoarseNodesPerDim, graphSpec);
+          denseCoarseGraph = true;
         }
       }
 
@@ -703,6 +706,7 @@ void StructuredRAPFactory<Scalar, LocalOrdinal, GlobalOrdinal, Node>::Build(Leve
       RAPparams->set("compute global constants", true);
 
       if (tripleProductImplementation == "unstructured") {
+        denseCoarseGraph = false;
         SubFactoryMonitor m2(*this, "MxMxM: Xpetra P^T x A x P (implicit)", coarseLevel);
         Xpetra::TripleMatrixMultiply<SC, LO, GO, NO>::
             MultiplyRAP(*P, doTranspose, *A, !doTranspose, *P, !doTranspose, *Ac, doFillComplete,
@@ -713,7 +717,7 @@ void StructuredRAPFactory<Scalar, LocalOrdinal, GlobalOrdinal, Node>::Build(Leve
         Details::StructuredRAPKernel<SC, LO, GO, NO>::Compute(
             *A, *P, *Ac, fineStencil, interpolationOrder,
             lFineNodesPerDim, lCoarseNodesPerDim,
-            structuredCoarseningRate, RAPparams);
+            structuredCoarseningRate, RAPparams, denseCoarseGraph);
 
         Ac->CreateView("stridedMaps", P, true, P, false);
       }
@@ -754,6 +758,11 @@ void StructuredRAPFactory<Scalar, LocalOrdinal, GlobalOrdinal, Node>::Build(Leve
         Ac->setObjectLabel(oss.str());
         Set(coarseLevel, "A", Ac);
 
+        auto metadata = MakeCoarseStencilMetadata(graphSpec);
+        if (!denseCoarseGraph)
+          metadata.blockLayout = FineStencilSpec::BlockLayout::Unknown;
+        Set(coarseLevel, "structuredFineStencil", metadata);
+        RAPparams->set("StructuredRAP dense graph", denseCoarseGraph);
         RAPparams->set("graph", Ac);
         Set(coarseLevel, "RAP reuse data", RAPparams);
       }
